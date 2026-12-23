@@ -331,10 +331,11 @@ impl Sdk<'_, '_> {
             self.p.list_first_code
         };
         let mut size = 60;
-        self.cursor = true;
         // The receiver task id is fixed while the card SDK runs, so read it once per scan.
         let receiver = self.host.read(self.p.receiver_cell, 1).await?[0];
         require(receiver != 0, "SDK task is unavailable")?;
+        let mut refused = None;
+        self.cursor = true;
         loop {
             // Persistent command and payload survive the asynchronous workers. One
             // write refreshes the payload at +64 and the command at +128 (the four
@@ -358,57 +359,19 @@ impl Sdk<'_, '_> {
                     &format!("Directory scan failed: {status:#x}"),
                 )?;
                 self.cursor = false;
-                return Ok(entries);
+                return refused.map_or(Ok(entries), Err);
             }
             let raw = self
                 .host
                 .read(base + 256, self.p.directory_context_bytes)
                 .await?;
-            let attributes = raw[self.p.directory_attribute_offset as usize];
-            if attributes & 8 == 0 && (directories || attributes & 0x10 == 0) {
-                let mut end = raw[..48].iter().position(|&v| v == 0).unwrap_or(48);
-                // The folder scan reports a subfolder as its full path with a trailing backslash ("A:\\FFDB\\")
-                // and attribute byte 0 (emulator, X-T4 2.12, 2026-12-03).
-                let slash_dir = directories && end > 0 && raw[end - 1] == b'\\';
-                if slash_dir {
-                    end -= 1;
+            // One entry this cannot name must not stop the scan: only its end closes the
+            // stock cursor, and an open one keeps the pool block until a restart.
+            match directory_entry(&raw, self.p, directories) {
+                Ok(entry) => entries.extend(entry),
+                Err(error) => {
+                    refused.get_or_insert(error);
                 }
-                let tail = raw[..end]
-                    .rsplit(|&v| v == b'\\' || v == b':')
-                    .next()
-                    .unwrap_or(&[]);
-                let mut name = Vec::new();
-                let dotted = tail.contains(&b'.');
-                for (i, &byte) in tail.iter().enumerate() {
-                    if !dotted && i == 8 {
-                        name.push(b'.')
-                    }
-                    if byte != b' ' {
-                        name.push(byte)
-                    }
-                }
-                if name.last() == Some(&b'.') {
-                    name.pop();
-                }
-                require(
-                    !name.is_empty()
-                        && name.len() <= 12
-                        && name
-                            .iter()
-                            .all(|b| b.is_ascii_graphic() && !b"\\/:".contains(b)),
-                    "Invalid SDK directory name",
-                )?;
-                let bytes = directory_size(
-                    &raw,
-                    self.p.directory_size_offset as usize,
-                    self.p.directory_size_bytes,
-                )?;
-                entries.push(DirectoryEntry {
-                    directory: slash_dir || attributes & 0x10 != 0,
-                    read_only: attributes & 1 != 0,
-                    name: String::from_utf8(name).map_err(|_| Error::InvalidToken)?,
-                    bytes,
-                });
             }
             code = if directories {
                 self.p.directory_next_code
@@ -718,6 +681,58 @@ impl Sdk<'_, '_> {
         )?;
         closed
     }
+}
+
+/// One record of the stock directory scan, or nothing for a volume label and for a folder
+/// that the file scan reports.
+fn directory_entry(raw: &[u8], p: &StockSdk, directories: bool) -> Result<Option<DirectoryEntry>> {
+    let attributes = raw[p.directory_attribute_offset as usize];
+    if attributes & 8 != 0 || !directories && attributes & 0x10 != 0 {
+        return Ok(None);
+    }
+    let mut end = raw[..48].iter().position(|&v| v == 0).unwrap_or(48);
+    // The folder scan reports a subfolder as its full path with a trailing backslash ("A:\\FFDB\\")
+    // and attribute byte 0 (emulator, X-T4 2.12, 2026-12-03).
+    let slash_dir = directories && end > 0 && raw[end - 1] == b'\\';
+    if slash_dir {
+        end -= 1;
+    }
+    let tail = raw[..end]
+        .rsplit(|&v| v == b'\\' || v == b':')
+        .next()
+        .unwrap_or(&[]);
+    let mut name = Vec::new();
+    let dotted = tail.contains(&b'.');
+    for (i, &byte) in tail.iter().enumerate() {
+        if !dotted && i == 8 {
+            name.push(b'.')
+        }
+        if byte != b' ' {
+            name.push(byte)
+        }
+    }
+    if name.last() == Some(&b'.') {
+        name.pop();
+    }
+    require(
+        !name.is_empty()
+            && name.len() <= 12
+            && name
+                .iter()
+                .all(|b| b.is_ascii_graphic() && !b"\\/:".contains(b)),
+        "Invalid SDK directory name",
+    )?;
+    let bytes = directory_size(
+        raw,
+        p.directory_size_offset as usize,
+        p.directory_size_bytes,
+    )?;
+    Ok(Some(DirectoryEntry {
+        directory: slash_dir || attributes & 0x10 != 0,
+        read_only: attributes & 1 != 0,
+        name: String::from_utf8(name).map_err(|_| Error::InvalidToken)?,
+        bytes,
+    }))
 }
 
 pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Result<Sdk<'a, 'p>> {

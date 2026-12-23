@@ -440,7 +440,9 @@ impl Camera {
                 } else {
                     assert!(code == 101 || code == 103)
                 }
-                if let Some((name, data, attributes)) = self.scan.pop() {
+                if self.failure == Some("scan refused") && code == 101 {
+                    self.done(0x1e, 0);
+                } else if let Some((name, data, attributes)) = self.scan.pop() {
                     let mut raw = vec![0; 120];
                     let n = name.rsplit('\\').next().unwrap().as_bytes();
                     raw[..n.len()].copy_from_slice(n);
@@ -2403,16 +2405,13 @@ fn the_x_t4_catalog_has_the_heap_facts() {
 #[test]
 fn a_fenced_volume_gives_back_the_slot_and_the_heap_block() {
     block_on(async {
-        // A name the listing refuses leaves the stock scan open; a refused close does not.
-        for (name, failure, pool_kept) in [
-            ("A:\\BAD\u{1}.BIN", None, true),
-            ("A:\\OK.BIN", Some("close refused"), false),
-        ] {
+        // A scan that fails leaves the stock cursor open; a refused close does not.
+        for (failure, pool_kept) in [("scan refused", true), ("close refused", false)] {
             let camera = copy_camera();
             {
                 let mut c = camera.lock().unwrap();
-                c.files.insert(name.into(), payload(9000));
                 c.files.insert("A:\\COPY.BIN".into(), payload(9000));
+                c.files.insert("A:\\OTHER.BIN".into(), payload(9));
             }
             let mut session = peer_session(Endpoint(camera.clone()), 8192, None)
                 .await
@@ -2428,7 +2427,7 @@ fn a_fenced_volume_gives_back_the_slot_and_the_heap_block() {
             };
             volume.execute(read).await.unwrap();
             assert!(camera.lock().unwrap().heap_block.is_some());
-            camera.lock().unwrap().failure = failure;
+            camera.lock().unwrap().failure = Some(failure);
             let list = || Request::ReadDirectory {
                 path: "A:\\".into(),
             };
@@ -2437,9 +2436,9 @@ fn a_fenced_volume_gives_back_the_slot_and_the_heap_block() {
             assert!(error.contains("fenced"), "{error}");
             volume.close().await.unwrap_err();
             let c = camera.lock().unwrap();
-            assert_eq!(c.word(SLOT), 0x8000, "{name:?}");
-            assert_eq!(c.heap_block, None, "{name:?}");
-            assert_eq!(c.allocated, pool_kept, "{name:?}");
+            assert_eq!(c.word(SLOT), 0x8000, "{failure}");
+            assert_eq!(c.heap_block, None, "{failure}");
+            assert_eq!(c.allocated, pool_kept, "{failure}");
         }
     })
 }
@@ -2596,5 +2595,38 @@ fn a_group_takes_files_larger_than_its_buffer() {
         let camera = copy_camera();
         let error = batch(&camera, Request::WriteMany { files: twice }).await;
         assert!(error.err().unwrap().to_string().contains("twice"));
+    })
+}
+
+#[test]
+fn a_name_the_listing_cannot_give_costs_nothing_but_the_listing() {
+    block_on(async {
+        let camera = copy_camera();
+        for name in ["A:\\AAA.BIN", "A:\\BAD\u{1}.BIN", "A:\\ZZZ.BIN"] {
+            camera.lock().unwrap().files.insert(name.into(), payload(9));
+        }
+        let mut session = peer_session(Endpoint(camera.clone()), 8192, None)
+            .await
+            .unwrap();
+        let profile = copy_profile();
+        let mut volume = Volume::attach(&mut session, limits(), &profile, None, None)
+            .await
+            .unwrap();
+        let list = Request::ReadDirectory {
+            path: "A:\\".into(),
+        };
+        let error = volume.execute(list).await.err().unwrap().to_string();
+        assert!(error.contains("Invalid SDK directory name"), "{error}");
+        // The same transaction goes on, and ends as if nothing had happened.
+        let read = Request::ReadAt {
+            path: "A:\\ZZZ.BIN".into(),
+            offset: 0,
+            size: 9,
+        };
+        assert!(
+            matches!(volume.execute(read).await.unwrap(), Response::Bytes(b) if b == payload(9))
+        );
+        volume.close().await.unwrap();
+        copy_restored(&camera.lock().unwrap());
     })
 }
