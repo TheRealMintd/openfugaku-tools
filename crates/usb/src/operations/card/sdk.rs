@@ -1,14 +1,45 @@
 //! Existing code only: borrow a stock call request, allocate data RAM, and
 //! wait for the stock SDK's own callbacks. No executable bytes are uploaded.
 use super::*;
-use crate::ff80::{SessionState, commands::diagnostic::DiagnosticTag};
-use crate::operations::borrowed::BorrowedQueries;
+use crate::ff80::{SessionState, sequence::SequenceCommand};
 use fujimod_catalog_card::StockSdk;
+use std::collections::BTreeSet;
+
+mod batch;
+mod heap;
+mod held;
 
 const SENTINEL: u32 = 0x713ef11e;
 const REQUEST_BYTES: u32 = 36;
 const DATA_OFFSET: u32 = 512;
 const DATA_RESERVATION: u32 = DATA_OFFSET + 32;
+/// Bytes compared by the CPU where a bulk transfer begins, ends, or is in the middle.
+const WINDOW: usize = 256;
+
+/// The camera's card task writes the completion words while they are being read. A word
+/// can then be part sentinel, part new (camera, 2026-12-22: status 0xf11e for 0).
+fn half_written(word: u32) -> bool {
+    let sentinel = SENTINEL.to_le_bytes();
+    word != SENTINEL
+        && word
+            .to_le_bytes()
+            .iter()
+            .zip(sentinel)
+            .any(|(a, b)| *a == b)
+}
+
+fn write(address: u32, bytes: Vec<u8>) -> SequenceCommand {
+    SequenceCommand::Write {
+        address: Address(address),
+        bytes,
+    }
+}
+fn read(address: u32, size: u32, expected: Option<Vec<u8>>) -> Result<SequenceCommand> {
+    Ok(SequenceCommand::Read {
+        range: range(address, size)?,
+        expected,
+    })
+}
 
 pub(super) struct Sdk<'a, 'p> {
     pub(super) host: Host<'a>,
@@ -16,92 +47,34 @@ pub(super) struct Sdk<'a, 'p> {
     slot: u32,
     table: u32,
     originals: Vec<(u32, Vec<u8>)>,
+    /// The pool block: paths, directory commands, and file bytes up to its size.
     base: Option<u32>,
     pool: u32,
+    /// The large block from the stock heap, once an operation needed it.
+    block: Option<u32>,
+    heap_tried: bool,
+    /// File bytes per stock call: the pool block's, or the large block's.
+    chunk: u32,
     handle: Option<u32>,
     active: Option<(String, u32)>,
     position: Option<u32>,
     pending: bool,
     cursor: bool,
-    /// Query output cell as first read; every later call's sequence guard re-verifies it.
-    outputs: Option<Vec<u8>>,
-    /// What the request area must hold when the next call opens: the original, or the
-    /// consumed copy of the previous request (the dispatcher zeroed its first word).
-    request_state: Vec<u8>,
-    /// Set by cleanup: from then on every call puts the original request area back.
-    settled: bool,
+    /// The query output cell as it was when the slot was borrowed.
+    outputs: Vec<u8>,
+    /// What the request area holds: the original, or the last request the dispatcher took.
+    request: Vec<u8>,
+    pub(super) receipt: Receipt,
 }
 impl Sdk<'_, '_> {
-    /// One stock call. `output` asks for the dispatcher's 8-byte result; a caller that
-    /// ignores it saves two commands (no priming write, no capture read).
-    async fn call(&mut self, target: u32, args: &[u32], output: bool) -> Result<Vec<u8>> {
-        require(args.len() <= 6, "Too many stock call arguments")?;
-        let before = self.originals[0].1.clone();
-        let state = self.request_state.clone();
-        self.host.check(self.p.request, &state).await?;
-        let mut w = vec![0; 9];
-        w[0] = target;
-        w[1..1 + args.len()].copy_from_slice(args);
-        let request = words(&w);
-        // The sequence below opens by comparing this cell with the value read
-        // once per operation, so a change between calls still stops it before any write.
-        let outputs = match &self.outputs {
-            Some(outputs) => outputs.clone(),
-            None => {
-                let outputs = self.host.read(self.p.query_output, 8).await?;
-                self.outputs = Some(outputs.clone());
-                outputs
-            }
-        };
-        let mut call = BorrowedQueries::new(
-            Address(self.slot),
-            Address(self.p.stock_callback),
-            Address(self.p.query_output),
-            outputs.clone(),
-        )?;
-        if output {
-            call.call(
-                Address(self.p.dispatcher),
-                DiagnosticTag::Research(0),
-                vec![(0, 0)],
-                vec![0; 8],
-            )?;
-        } else {
-            call.call_discarding_output(
-                Address(self.p.dispatcher),
-                DiagnosticTag::Research(0),
-                vec![(0, 0)],
-            )?;
-        }
-        self.host.write(self.p.request, &request).await?;
-        let result = call.invoke(self.host.session, self.host.limits).await;
-        if self.host.session.state() == SessionState::Ready {
-            let current = self.host.read(self.p.request, REQUEST_BYTES).await?;
-            let mut consumed = request.clone();
-            consumed[..4].fill(0);
-            require(
-                current == request || current == consumed,
-                "Stock request ownership changed; preserve RAM",
-            )?;
-            // The sequence has already restored and verified the callback slot and the
-            // output cell. A consumed request area is left as it is while calls follow
-            // (the next call's opening check expects exactly that); anything else, a
-            // failed call, or the last call of the operation puts the original back, and
-            // cleanup reads it once more.
-            if current == consumed && result.is_ok() && !self.settled {
-                self.request_state = consumed;
-            } else {
-                self.host.write(self.p.request, &before).await?;
-                self.request_state = before;
-            }
-        }
-        Ok(result?.remove(0).1)
-    }
     fn base(&self) -> Result<u32> {
         self.base.ok_or_else(|| fail("No allocated card buffer"))
     }
     fn buffer(&self) -> Result<u32> {
-        Ok((self.base()? + DATA_OFFSET + 31) & !31)
+        Ok(match self.block {
+            Some(block) => (block + 31) & !31,
+            None => (self.base()? + DATA_OFFSET + 31) & !31,
+        })
     }
 
     async fn read_buffer(&mut self, address: u32, size: u32) -> Result<Vec<u8>> {
@@ -121,61 +94,107 @@ impl Sdk<'_, '_> {
         };
         let padded = size.checked_add(31).ok_or(Error::AddressOverflow)? & !31;
         require(
-            address.is_multiple_of(32) && padded <= self.p.chunk_bytes,
+            address.is_multiple_of(32) && padded <= self.chunk,
             "Invalid owned E1 range",
         )?;
         let original = self.host.read(source, 8).await?;
-        let control = self.host.read(address, size.min(256)).await?;
+        let control = self.host.read(address, size.min(WINDOW as u32)).await?;
         let selected = words(&[address, padded]);
         self.host.write(source, &selected).await?;
         self.host.check(source, &selected).await?;
-        let result = self
-            .host
-            .session
-            .read_data(0, NonZeroU32::new(padded).ok_or(Error::InvalidLength)?)
-            .await;
+        let result = self.read_published(padded).await;
         if self.host.session.state() == SessionState::Ready {
             self.host.check(source, &selected).await?;
             self.host.write(source, &original).await?;
             self.host.check(source, &original).await?;
         }
         let mut raw = result?;
+        raw.truncate(size as usize);
+        // The tail shows that the whole block had left the CPU caches when E1 fetched it.
+        let tail = size.saturating_sub(WINDOW as u32);
+        let last = self.host.read(address + tail, size - tail).await?;
         require(
-            raw.starts_with(&control),
+            raw.starts_with(&control) && raw.ends_with(&last),
             "E1 file bytes differ from the CPU control read",
         )?;
-        raw.truncate(size as usize);
         Ok(raw)
     }
 
+    /// E1 from the published source, in transfers the session accepts.
+    async fn read_published(&mut self, padded: u32) -> Result<Vec<u8>> {
+        let most = self.host.session.max_reply_bytes().get();
+        let began = Instant::now();
+        let mut raw = Vec::with_capacity(padded as usize);
+        while (raw.len() as u32) < padded {
+            let offset = raw.len() as u32;
+            let n = NonZeroU32::new(most.min(padded - offset)).ok_or(Error::InvalidLength)?;
+            raw.extend(self.host.session.read_data(offset, n).await?);
+            self.receipt.e1_transfers += 1;
+        }
+        self.receipt.e1_us += began.elapsed().as_micros() as u64;
+        Ok(raw)
+    }
+
+    /// Fill the buffer for the device, which reads it from RAM, not from the CPU caches.
     async fn write_buffer(&mut self, address: u32, raw: &[u8]) -> Result<()> {
-        if self
+        let length = u32::try_from(raw.len()).map_err(|_| Error::InvalidLength)?;
+        let admitted = self
             .host
             .io
             .as_ref()
-            .is_some_and(|io| io.admits_write(address, raw.len() as u32, self.p.chunk_bytes))
-        {
+            .is_some_and(|io| io.admits_write(address, length, self.chunk));
+        if admitted {
             // Discard dirty cached aliases before DMA. Afterward no CPU access
             // touches the payload until the existing post-transfer sync.
-            self.call(self.p.cache, &[], false).await?;
+            self.call(self.p.cache, &[]).await?;
         }
-        self.host
-            .write_owned(address, raw, self.p.chunk_bytes)
-            .await
+        let began = Instant::now();
+        let uploaded = self.host.write_owned(address, raw, self.chunk).await?;
+        self.receipt.upload_us += began.elapsed().as_micros() as u64;
+        self.call(self.p.cache, &[]).await?;
+        if !uploaded {
+            self.receipt.cpu_written += u64::from(length);
+            if !admitted {
+                return Ok(());
+            }
+        } else {
+            self.receipt.uploaded += u64::from(length);
+        }
+        // The upload as the CPU sees it after the sync, before the card gets it. The
+        // X-T4's stock driver copies the first and last packet of a 64 KiB piece with
+        // the CPU and lets DMA place the rest, so the middle window lies inside a piece.
+        let last = raw.len().saturating_sub(WINDOW);
+        let middle = (raw.len() / 2 / 65536 * 65536 + 2048).min(last);
+        for at in BTreeSet::from([0, middle, last]) {
+            let expected = &raw[at..raw.len().min(at + WINDOW)];
+            require(
+                self.host
+                    .read(address + at as u32, expected.len() as u32)
+                    .await?
+                    == expected,
+                "Uploaded file bytes differ from the CPU control read",
+            )?;
+        }
+        Ok(())
     }
 
     async fn allocate(&mut self) -> Result<()> {
-        self.host.put(self.p.error, SENTINEL).await?;
+        let before = vec![
+            write(self.p.error, words(&[SENTINEL])),
+            write(self.p.query_output, vec![0; 8]),
+        ];
+        let arguments = [
+            self.pool,
+            self.p.chunk_bytes + DATA_RESERVATION,
+            self.p.query_output,
+            0,
+        ];
         let result = self
-            .call(
+            .call_with(
                 self.p.allocate,
-                &[
-                    self.pool,
-                    self.p.chunk_bytes + DATA_RESERVATION,
-                    self.p.query_output,
-                    0,
-                ],
-                true,
+                &arguments,
+                before,
+                Some((self.p.query_output, 8)),
             )
             .await?;
         let base = u32_at(&result, 0);
@@ -197,56 +216,46 @@ impl Sdk<'_, '_> {
         )?;
         Ok(())
     }
-    /// The value sentinel is only needed by a caller that reads the value back.
-    async fn start(&mut self, target: u32, args: &[u32], value_required: bool) -> Result<()> {
-        require(!self.pending, "A card callback is outstanding")?;
-        self.host.put(self.p.status, SENTINEL).await?;
-        if value_required {
-            self.host.put(self.p.value, SENTINEL).await?;
-        }
-        self.pending = true;
-        self.call(target, args, false).await?;
-        Ok(())
-    }
-    /// Both completion words in one read when they are near each other.
-    async fn status_and_value(&mut self) -> Result<(u32, u32)> {
-        let (status, value) = (self.p.status, self.p.value);
-        let low = status.min(value);
-        let span = status.max(value) - low + 4;
-        if span <= 256 {
-            let raw = self.host.read(low, span).await?;
-            return Ok((
-                u32_at(&raw, (status - low) as usize),
-                u32_at(&raw, (value - low) as usize),
-            ));
-        }
-        Ok((self.host.word(status).await?, self.host.word(value).await?))
-    }
-    async fn completion(&mut self, value_required: bool) -> Result<(u32, u32)> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (status, value) = self.status_and_value().await?;
-            if status != SENTINEL && (!value_required || status != 0 || value != SENTINEL) {
-                self.pending = false;
-                return Ok((status, value));
-            }
-            if Instant::now() >= deadline {
-                self.host.session.invalidate_completion();
-                return Err(fail("SDK callback completion unknown; retain RAM"));
-            }
-            futures_timer::Delay::new(Duration::from_millis(10)).await;
-        }
-    }
     async fn io(&mut self, target: u32, args: &[u32], value_required: bool) -> Result<(u32, u32)> {
+        self.io_after(Vec::new(), target, args, value_required)
+            .await
+    }
+    /// One file call, with `before` written ahead of it in the same sequence.
+    async fn io_after(
+        &mut self,
+        before: Vec<SequenceCommand>,
+        target: u32,
+        args: &[u32],
+        value_required: bool,
+    ) -> Result<(u32, u32)> {
         let mut arguments = vec![self.p.completion];
         arguments.extend(args);
-        self.start(target, &arguments, value_required).await?;
-        self.completion(value_required).await
+        let began = Instant::now();
+        let result = self.run(before, target, &arguments, value_required).await;
+        self.receipt.file_us += began.elapsed().as_micros() as u64;
+        result
     }
-    async fn path(&mut self, path: &str) -> Result<()> {
-        self.host
-            .write(self.base()?, &[path.as_bytes(), b"\0"].concat())
-            .await
+    /// The path argument of a stock call, in the pool block.
+    fn path(&self, path: &str) -> Result<SequenceCommand> {
+        Ok(write(self.base()?, [path.as_bytes(), b"\0"].concat()))
+    }
+    /// Open a file with nothing else open; the stock status when the camera refuses it.
+    async fn try_open(&mut self, path: &str, mode: u32) -> Result<Option<u32>> {
+        let name = self.path(path)?;
+        let (status, handle) = self
+            .io_after(vec![name], self.p.open, &[self.base()?, mode], true)
+            .await?;
+        if status != 0 {
+            return Ok(Some(status));
+        }
+        require(
+            handle > 0 && handle <= 0x0fffffff,
+            "Invalid SD0 file handle",
+        )?;
+        self.handle = Some(handle);
+        self.active = Some((path.to_owned(), mode));
+        self.position = if mode == 2 { None } else { Some(0) };
+        Ok(None)
     }
     async fn open(&mut self, path: &str, mode: u32) -> Result<()> {
         if self
@@ -258,17 +267,10 @@ impl Sdk<'_, '_> {
             return Ok(());
         }
         self.close().await?;
-        self.path(path).await?;
-        let (status, handle) = self.io(self.p.open, &[self.base()?, mode], true).await?;
-        require(status == 0, &format!("Card open failed: {status:#x}"))?;
-        require(
-            handle > 0 && handle <= 0x0fffffff,
-            "Invalid SD0 file handle",
-        )?;
-        self.handle = Some(handle);
-        self.active = Some((path.to_owned(), mode));
-        self.position = if mode == 2 { None } else { Some(0) };
-        Ok(())
+        match self.try_open(path, mode).await? {
+            Some(status) => Err(fail(format!("Card open failed: {status:#x} ({path})"))),
+            None => Ok(()),
+        }
     }
     async fn seek(&mut self, offset: u32) -> Result<()> {
         if self.position == Some(offset) {
@@ -300,6 +302,12 @@ impl Sdk<'_, '_> {
         Ok(())
     }
     async fn scan(&mut self, pattern: &str, directories: bool) -> Result<Vec<DirectoryEntry>> {
+        let began = Instant::now();
+        let entries = self.scan_all(pattern, directories).await;
+        self.receipt.scan_us += began.elapsed().as_micros() as u64;
+        entries
+    }
+    async fn scan_all(&mut self, pattern: &str, directories: bool) -> Result<Vec<DirectoryEntry>> {
         self.close().await?;
         require(
             !self.cursor && self.handle.is_none(),
@@ -336,9 +344,14 @@ impl Sdk<'_, '_> {
             let mut block = payload.clone();
             block.extend_from_slice(&[0; 4]);
             block.extend_from_slice(&command);
-            self.host.write(base + 64, &block).await?;
-            self.start(self.p.send, &[base + 128], false).await?;
-            let (status, _) = self.completion(false).await?;
+            let (status, _) = self
+                .run(
+                    vec![write(base + 64, block)],
+                    self.p.send,
+                    &[base + 128],
+                    false,
+                )
+                .await?;
             if status != 0 {
                 require(
                     status == self.p.end_of_directory_status,
@@ -451,9 +464,10 @@ impl Sdk<'_, '_> {
                 }
                 self.open(&path, 0).await?;
                 self.seek(offset).await?;
+                self.make_room(u64::from(size), 0).await?;
                 let mut data = Vec::with_capacity(size as usize);
                 while data.len() < size as usize {
-                    let count = self.p.chunk_bytes.min(size - data.len() as u32);
+                    let count = self.chunk.min(size - data.len() as u32);
                     let buffer = self.buffer()?;
                     let (status, n) = self
                         .io(
@@ -464,7 +478,7 @@ impl Sdk<'_, '_> {
                         .await?;
                     require(status == 0 && n <= count, "SDK ranged read failed")?;
                     if n > 0 {
-                        self.call(self.p.cache, &[], false).await?;
+                        self.call(self.p.cache, &[]).await?;
                         data.extend(self.read_buffer(buffer, n).await?);
                     }
                     self.position = self.position.and_then(|p| p.checked_add(n));
@@ -477,10 +491,10 @@ impl Sdk<'_, '_> {
             Request::WriteAt { path, offset, data } => {
                 self.open(&path, 2).await?;
                 self.seek(offset).await?;
-                for raw in data.chunks(self.p.chunk_bytes as usize) {
+                self.make_room(data.len() as u64, 0).await?;
+                for raw in data.chunks(self.chunk as usize) {
                     let buffer = self.buffer()?;
                     self.write_buffer(buffer, raw).await?;
-                    self.call(self.p.cache, &[], false).await?;
                     let (status, n) = self
                         .io(
                             self.p.write,
@@ -498,8 +512,10 @@ impl Sdk<'_, '_> {
             }
             Request::Delete { path } => {
                 if !self.scan(&path, false).await?.is_empty() {
-                    self.path(&path).await?;
-                    let (status, _) = self.io(self.p.unlink, &[self.base()?], false).await?;
+                    let name = self.path(&path)?;
+                    let (status, _) = self
+                        .io_after(vec![name], self.p.unlink, &[self.base()?], false)
+                        .await?;
                     require(status == 0, &format!("Card unlink failed: {status:#x}"))?;
                 }
                 require(
@@ -512,133 +528,182 @@ impl Sdk<'_, '_> {
                 path,
                 max_bytes,
                 expected_bytes,
-            } => {
-                self.close().await?;
-                self.open(&path, 0).await?;
-                let mut data = Vec::new();
-                // The X-T4 2.12 stock read returns a nonzero status, not a zero count, when it is called at the end
-                // of a file whose size is an exact multiple of the chunk (emulator, 2026-12-02). An error at a chunk
-                // boundary is therefore accepted as the end only if the directory entry confirms the size read.
-                let mut boundary_error = false;
-                loop {
-                    let size = match expected_bytes {
-                        // Known size: ask for exactly what is missing; no probe past the end.
-                        Some(expected) => self.p.chunk_bytes.min(expected - data.len() as u32),
-                        None => self.p.chunk_bytes.min(
-                            max_bytes
-                                .saturating_sub(data.len() as u32)
-                                .saturating_add(1),
-                        ),
-                    };
-                    let buffer = self.buffer()?;
-                    let (status, n) = self
-                        .io(
-                            self.p.read,
-                            &[self.handle.expect("opened"), size, buffer],
-                            true,
-                        )
-                        .await?;
-                    if expected_bytes.is_none()
-                        && status != 0
-                        && !data.is_empty()
-                        && data.len() % self.p.chunk_bytes as usize == 0
-                    {
-                        boundary_error = true;
-                        break;
-                    }
-                    require(
-                        status == 0 && n <= size,
-                        "SDK read failed or returned an invalid count",
-                    )?;
-                    require(
-                        data.len() as u64 + u64::from(n) <= u64::from(max_bytes),
-                        "File exceeds requested limit",
-                    )?;
-                    if n > 0 {
-                        self.call(self.p.cache, &[], false).await?;
-                        data.extend(self.read_buffer(buffer, n).await?);
-                    }
-                    if let Some(expected) = expected_bytes {
-                        require(
-                            n == size,
-                            &format!(
-                                "File is shorter than the expected {expected} bytes ({} read)",
-                                data.len()
-                            ),
-                        )?;
-                        if data.len() as u32 == expected {
-                            break;
-                        }
-                    } else if n < size {
-                        break;
-                    }
-                }
-                self.close().await?;
-                if boundary_error {
-                    let entries = self.scan(&path, false).await?;
-                    require(
-                        entries.len() == 1 && entries[0].bytes as usize == data.len(),
-                        "SDK read failed or returned an invalid count",
-                    )?;
-                }
-                Ok(Response::Bytes(data))
-            }
+            } => match self.read_file(&path, max_bytes, expected_bytes).await? {
+                Some(data) => Ok(Response::Bytes(data)),
+                None => Err(fail("File exceeds requested limit")),
+            },
             Request::Write { path, data } => {
-                self.open(&path, 1).await?;
-                for raw in data.chunks(self.p.chunk_bytes as usize) {
-                    let buffer = self.buffer()?;
-                    self.write_buffer(buffer, raw).await?;
-                    self.call(self.p.cache, &[], false).await?;
-                    let (status, n) = self
-                        .io(
-                            self.p.write,
-                            &[self.handle.expect("opened"), raw.len() as u32, buffer],
-                            true,
-                        )
-                        .await?;
-                    require(
-                        status == 0 && n as usize == raw.len(),
-                        "SDK short/error write",
-                    )?;
-                }
-                self.close().await?;
+                self.write_file(&path, &data).await?;
                 Ok(Response::Done)
             }
+            Request::ReadMany { files } => Ok(Response::Files(self.read_many(&files).await?)),
+            Request::WriteMany { files } => {
+                self.write_many(&files).await?;
+                Ok(Response::Done)
+            }
+            Request::DeleteMany { paths } => self.delete_many(&paths).await,
         }
     }
+    /// A whole file, or nothing when it is larger than `max_bytes`.
+    async fn read_file(
+        &mut self,
+        path: &str,
+        max_bytes: u32,
+        expected_bytes: Option<u32>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.close().await?;
+        self.open(path, 0).await?;
+        self.make_room(u64::from(expected_bytes.unwrap_or(0)), 0)
+            .await?;
+        let mut data = Vec::new();
+        // The X-T4 2.12 stock read returns a nonzero status, not a zero count, when it is called at the end
+        // of a file: after its last full chunk, or at once for an empty file (emulator, 2026-12-02). A refused
+        // read is therefore accepted as the end only if the directory entry confirms the size read.
+        let mut boundary_error = None;
+        loop {
+            let size = match expected_bytes {
+                // Known size: ask for exactly what is missing; no probe past the end.
+                Some(expected) => self.chunk.min(expected - data.len() as u32),
+                None => self.chunk.min(
+                    max_bytes
+                        .saturating_sub(data.len() as u32)
+                        .saturating_add(1),
+                ),
+            };
+            let buffer = self.buffer()?;
+            let (status, n) = self
+                .io(
+                    self.p.read,
+                    &[self.handle.expect("opened"), size, buffer],
+                    true,
+                )
+                .await?;
+            if expected_bytes.is_none() && status != 0 {
+                boundary_error = Some(status);
+                break;
+            }
+            require(
+                status == 0 && n <= size,
+                &format!(
+                    "SDK read failed or returned an invalid count (status {status:#x}, \
+                     {n} of {size} bytes at {})",
+                    data.len()
+                ),
+            )?;
+            if data.len() as u64 + u64::from(n) > u64::from(max_bytes) {
+                self.close().await?;
+                return Ok(None);
+            }
+            if n > 0 {
+                self.call(self.p.cache, &[]).await?;
+                data.extend(self.read_buffer(buffer, n).await?);
+            }
+            if let Some(expected) = expected_bytes {
+                require(
+                    n == size,
+                    &format!(
+                        "File is shorter than the expected {expected} bytes ({} read)",
+                        data.len()
+                    ),
+                )?;
+                if data.len() as u32 == expected {
+                    break;
+                }
+            } else if n < size {
+                break;
+            } else {
+                // The file goes on, for all we know up to the limit.
+                self.make_room(u64::from(max_bytes) - data.len() as u64, 0)
+                    .await?;
+            }
+        }
+        self.close().await?;
+        if let Some(status) = boundary_error {
+            let entries = self.scan(path, false).await?;
+            require(
+                entries.len() == 1 && entries[0].bytes as usize == data.len(),
+                &format!(
+                    "SDK read failed or returned an invalid count (status {status:#x} at {})",
+                    data.len()
+                ),
+            )?;
+        }
+        Ok(Some(data))
+    }
+
+    /// Create or replace a whole file. Its first bytes are in the camera, and checked,
+    /// before a file of that name is touched.
+    async fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.close().await?;
+        self.make_room(data.len() as u64, 0).await?;
+        for raw in data.chunks(self.chunk as usize) {
+            let buffer = self.buffer()?;
+            self.write_buffer(buffer, raw).await?;
+            self.open(path, 1).await?;
+            let (status, n) = self
+                .io(
+                    self.p.write,
+                    &[self.handle.expect("opened"), raw.len() as u32, buffer],
+                    true,
+                )
+                .await?;
+            require(
+                status == 0 && n as usize == raw.len(),
+                "SDK short/error write",
+            )?;
+        }
+        self.open(path, 1).await?;
+        self.close().await
+    }
+
     pub(super) async fn cleanup(&mut self) -> Result<()> {
+        let result = self.give_back().await;
+        if result.is_err() && self.host.session.state() == SessionState::Ready {
+            // Whatever went wrong, the firmware gets its query slot back.
+            self.release().await?;
+        }
+        result
+    }
+    async fn give_back(&mut self) -> Result<()> {
+        if self.host.session.state() == SessionState::Ready && !self.idle() {
+            // The buffer stays with an uncertain call; the query slot need not, nor the
+            // heap block when only a directory scan was cut short.
+            if !self.pending {
+                self.free_block().await?;
+            }
+            self.release().await?;
+        }
         require(
             self.host.session.state() == SessionState::Ready && !self.pending && !self.cursor,
             "Uncertain card operation; retain RAM",
         )?;
-        self.settled = true;
-        self.close().await?;
+        let closed = self.close().await;
+        if closed.is_err() {
+            if self.host.session.state() != SessionState::Ready || self.pending {
+                return closed;
+            }
+            // The close came back and was refused, so no transfer is under way: report
+            // it, but give everything else back first.
+            self.handle = None;
+            self.active = None;
+            self.position = None;
+        }
+        self.free_block().await?;
         if let Some(base) = self.base {
             self.host.put(self.p.error, SENTINEL).await?;
-            self.call(self.p.release, &[self.pool, base], false).await?;
+            self.call(self.p.release, &[self.pool, base]).await?;
             require(
                 self.host.word(self.p.error).await? == SENTINEL,
                 "RAM pool release failed",
             )?;
             self.base = None;
         }
-        let mut written = Vec::new();
-        for (index, (address, raw)) in self.originals.clone().into_iter().enumerate() {
-            // The request area is normally already original; reading it first
-            // saves the write when so, and a difference is still rewritten and verified.
-            if index == 0 {
-                if self.host.read(address, raw.len() as u32).await? == raw {
-                    continue;
-                }
-                self.host.write(address, &raw).await?;
-                self.host.check(address, &raw).await?;
-                continue;
-            }
-            self.host.write(address, &raw).await?;
-            written.push((address, raw));
+        self.release().await?;
+        for (address, raw) in &self.originals {
+            self.host.write(*address, raw).await?;
         }
         // Verify after all writes; cells close together are read back together.
-        let cells: Vec<(u32, &[u8])> = written.iter().map(|(a, r)| (*a, &r[..])).collect();
+        let cells: Vec<(u32, &[u8])> = self.originals.iter().map(|(a, r)| (*a, &r[..])).collect();
         self.host.check_cells(&cells).await?;
         require(
             self.host.word(self.p.callback_table_pointer).await? == self.table,
@@ -650,7 +715,8 @@ impl Sdk<'_, '_> {
                 Sha256::digest(self.host.read(self.table, self.p.table_bytes).await?)
             ) == self.p.table_sha256,
             "Service callbacks were not restored",
-        )
+        )?;
+        closed
     }
 }
 
@@ -691,7 +757,7 @@ pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Resu
     let sdk_table_cell = u32_at(&next(), 0);
     let drive_map = u32_at(&next(), 0);
     let table = u32_at(&next(), 0);
-    let originals: Vec<(u32, Vec<u8>)> = [p.request, p.status, p.value, p.error]
+    let mut originals: Vec<(u32, Vec<u8>)> = [p.request, p.status, p.value, p.error]
         .into_iter()
         .map(|address| (address, next()))
         .collect();
@@ -705,14 +771,19 @@ pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Resu
         "SD0 SDK unavailable",
     )?;
     require(table.is_multiple_of(4), "Service callback table differs")?;
-    let table_raw = host.read(table, p.table_bytes).await?;
+    let slot = table
+        .checked_add(p.callback_offset)
+        .ok_or(Error::AddressOverflow)?;
+    let mut table_raw = host.read(table, p.table_bytes).await?;
+    if held::recover_slot(&mut host, p, slot, &mut table_raw, &originals[0].1).await? {
+        for (address, raw) in &mut originals {
+            *raw = host.read(*address, raw.len() as u32).await?;
+        }
+    }
     require(
         format!("{:x}", Sha256::digest(&table_raw)) == p.table_sha256,
         "Service callback table differs",
     )?;
-    let slot = table
-        .checked_add(p.callback_offset)
-        .ok_or(Error::AddressOverflow)?;
     require(
         table_bytes_word(&table_raw, p.callback_offset)? == p.stock_callback,
         "Query callback differs",
@@ -721,8 +792,8 @@ pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Resu
         u32_at(&originals[0].1, 0) == 0 && u32_at(&originals[0].1, 32) == 0,
         "Stock dispatcher has outstanding callbacks",
     )?;
-    let originals_request = originals[0].1.clone();
     require(pool > 0 && pool < 0x8000, "Stock pool unavailable")?;
+    let request = originals[0].1.clone();
     let mut sdk = Sdk {
         host,
         p,
@@ -731,16 +802,23 @@ pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Resu
         originals,
         base: None,
         pool,
+        block: None,
+        heap_tried: false,
+        chunk: p.chunk_bytes,
         handle: None,
         active: None,
         position: None,
         pending: false,
         cursor: false,
-        outputs: None,
-        request_state: originals_request,
-        settled: false,
+        outputs: Vec::new(),
+        request,
+        receipt: Receipt::default(),
     };
-    if let Err(error) = sdk.allocate().await {
+    let ready = match sdk.hold().await {
+        Ok(()) => sdk.allocate().await,
+        refused => refused,
+    };
+    if let Err(error) = ready {
         return match sdk.cleanup().await {
             Ok(()) => Err(error),
             Err(cleanup) => {
@@ -752,10 +830,17 @@ pub(super) async fn prepare<'a, 'p>(mut host: Host<'a>, p: &'p StockSdk) -> Resu
     Ok(sdk)
 }
 
-pub(super) async fn execute(host: Host<'_>, p: &StockSdk, request: Request) -> Result<Response> {
+pub(super) async fn execute(
+    host: Host<'_>,
+    p: &StockSdk,
+    request: Request,
+    receipt: &mut Receipt,
+) -> Result<Response> {
     let mut sdk = prepare(host, p).await?;
     let result = sdk.transfer(request).await;
+    sdk.receipt.buffer_bytes = sdk.chunk;
     let cleanup = sdk.cleanup().await;
+    *receipt = sdk.receipt.clone();
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
@@ -772,7 +857,9 @@ pub(super) async fn execute(host: Host<'_>, p: &StockSdk, request: Request) -> R
 fn table_bytes_word(raw: &[u8], offset: u32) -> Result<u32> {
     // the slot must lie inside the hashed table bytes (a profile with it outside would otherwise panic here)
     require(
-        (offset as usize).checked_add(4).is_some_and(|end| end <= raw.len()),
+        (offset as usize)
+            .checked_add(4)
+            .is_some_and(|end| end <= raw.len()),
         "Query callback outside the hashed table",
     )?;
     Ok(u32_at(raw, offset as usize))

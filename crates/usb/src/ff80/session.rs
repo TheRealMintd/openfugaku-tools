@@ -12,7 +12,7 @@ use crate::{
     connection::{Backend, Io},
     error::{ProtocolError, check_limit},
 };
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionState {
@@ -36,9 +36,9 @@ pub struct SessionInfo {
 /// a camera reset, firmware cleanup or service-mode transition.
 pub struct Session {
     core: Core<crate::trace::Observed<Backend>>,
-    /// Digest of the card capability whose identity and stock-code checks
-    /// already passed on this connection; cleared by any failed card operation.
-    card_verified: Option<[u8; 32]>,
+    /// What this connection has already read of the running firmware: the digest of
+    /// a set of checks, and whether the camera passed it.
+    proofs: BTreeMap<[u8; 32], bool>,
 }
 impl Session {
     pub(crate) async fn open(
@@ -48,7 +48,7 @@ impl Session {
     ) -> Result<Self> {
         Ok(Self {
             core: Core::open(crate::trace::Observed::new(io, trace), max_reply_bytes).await?,
-            card_verified: None,
+            proofs: BTreeMap::new(),
         })
     }
     pub(crate) async fn replay(
@@ -62,7 +62,7 @@ impl Session {
                 max_reply_bytes,
             )
             .await?,
-            card_verified: None,
+            proofs: BTreeMap::new(),
         })
     }
     pub(crate) async fn from_peer(
@@ -76,7 +76,7 @@ impl Session {
                 max_reply_bytes,
             )
             .await?,
-            card_verified: None,
+            proofs: BTreeMap::new(),
         })
     }
     /// Callback operation boundary: retain a completed raw reply so the caller
@@ -89,11 +89,18 @@ impl Session {
             .command(request.encode(), request.reply_capacity().get(), Ok)
             .await
     }
-    pub(crate) fn card_verified(&self) -> Option<[u8; 32]> {
-        self.card_verified
+    /// Whether the camera passed the checks with this digest on this connection;
+    /// `None` when they have not been read yet. Identity and stock code cannot change
+    /// without a restart, which ends the connection.
+    pub fn proof(&self, checks: &[u8; 32]) -> Option<bool> {
+        self.proofs.get(checks).copied()
     }
-    pub(crate) fn set_card_verified(&mut self, digest: Option<[u8; 32]>) {
-        self.card_verified = digest;
+    pub fn set_proof(&mut self, checks: [u8; 32], passed: bool) {
+        self.proofs.insert(checks, passed);
+    }
+    /// After a failed operation everything is proven again.
+    pub fn forget_proofs(&mut self) {
+        self.proofs.clear();
     }
     pub fn trace(&self) -> Option<crate::trace::Trace> {
         self.core.io.trace()
